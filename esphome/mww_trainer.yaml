@@ -34,6 +34,9 @@ interval:
           id(mww).set_capture_training_targets(id(capture_training_targets).state);
 
 text_sensor:
+  # The integration reads this digest to prove which model is loaded, and hides
+  # the entity so the 64-character value does not fill the device page. The
+  # version number below is what the device page shows.
   - platform: template
     name: "Runtime Model SHA256"
     id: runtime_model_sha256
@@ -186,6 +189,20 @@ text:
     set_action:
       - lambda: |-
           id(mww).set_capture_training_targets(x);
+
+  # The published version number of the model the device is running (for
+  # example "v7"). Written by the Home Assistant integration; it is the
+  # readable form of the runtime digest above.
+  - platform: template
+    id: trainer_model_version
+    name: "Trainer Model Version"
+    icon: mdi:tag-outline
+    entity_category: diagnostic
+    optimistic: true
+    restore_value: true
+    initial_value: "unknown"
+    mode: TEXT
+    max_length: 32
 
   - platform: template
     id: trainer_manifest_url

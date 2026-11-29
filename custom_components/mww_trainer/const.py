@@ -7,6 +7,7 @@ CONF_STATUS = "status_entity"
 CONF_COUNT = "count_entity"
 CONF_TARGETS = "target_entity"
 CONF_MANIFEST = "manifest_entity"
+CONF_VERSION = "version_entity"
 CONF_EXTRA_TARGETS = "extra_targets"
 CONF_AUTO = "automatic_updates"
 SCAN_INTERVAL_SECONDS = 300

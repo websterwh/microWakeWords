@@ -11,6 +11,7 @@ from aiohttp import ClientError, ClientTimeout
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -19,12 +20,12 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .catalog import publish
 from .const import (
     DOMAIN, CONF_URL, CONF_MODEL, CONF_BUTTON, CONF_STATUS,
-    CONF_COUNT, CONF_TARGETS, CONF_MANIFEST, CONF_EXTRA_TARGETS,
-    CONF_AUTO, CONF_DEVICE, SCAN_INTERVAL_SECONDS,
+    CONF_COUNT, CONF_TARGETS, CONF_MANIFEST, CONF_VERSION,
+    CONF_EXTRA_TARGETS, CONF_AUTO, CONF_DEVICE, SCAN_INTERVAL_SECONDS,
 )
 from .device import device_adapter, configured_entities, UnsupportedDevice
 from .revision import (
-    MAX_AUTO_ATTEMPTS, RevisionStatus, RevisionTracker,
+    MAX_AUTO_ATTEMPTS, RevisionStatus, RevisionTracker, abbreviate,
     may_auto_install, normalise_hash, verified_deployment,
 )
 
@@ -75,6 +76,10 @@ class TrainerCoordinator(DataUpdateCoordinator):
         self.auto_attempts = {}
         self._install_lock = asyncio.Lock()
         self._revision_group = revision_group(hass, self.settings)
+        # Trainer publish version per model digest. A digest is the identity;
+        # the trainer's own version number is what its UI shows, and it is what
+        # makes the satellite's device page readable.
+        self._versions = {}
 
     @property
     def settings(self):
@@ -199,6 +204,66 @@ class TrainerCoordinator(DataUpdateCoordinator):
                 )
             return bytes(payload)
 
+    async def _async_model_version(self, key, model_file, digest):
+        """Return the trainer's publish version number for a model digest.
+
+        The trainer names each published run with a small integer (its UI calls
+        it "Version 7"). A digest is still the only identity a satellite can
+        report, so the number is recovered by matching the digest against the
+        run artifacts. Results are cached per digest: the artifacts only need
+        to be downloaded once each, when a satellite first reports that model.
+        """
+        digest = normalise_hash(digest)
+        if digest is None:
+            return None
+        if digest in self._versions:
+            return self._versions[digest]
+        try:
+            history = await self._get_json(
+                "/api/wake_word_library/" + quote(key) + "/history"
+            )
+        except (ClientError, asyncio.TimeoutError, ValueError) as err:
+            _LOGGER.debug("Trainer version history unavailable for %s: %s", key, err)
+            return None
+        if not isinstance(history, dict):
+            return None
+        runs = [
+            run for run in (history.get("runs") or [])
+            if isinstance(run, dict) and isinstance(run.get("version"), int)
+        ]
+        runs.sort(key=lambda run: run["version"], reverse=True)
+        for run in runs:
+            run_id = str(run.get("run_id") or "")
+            if not run_id or not all(ch.isalnum() or ch in "_-" for ch in run_id):
+                continue
+            path = "/api/wake_word_library/{}/runs/{}/artifacts/{}".format(
+                quote(key), quote(run_id), quote(model_file)
+            )
+            try:
+                payload = await self._get_model(path)
+            except (ClientError, asyncio.TimeoutError, ValueError, UpdateFailed):
+                continue
+            if hashlib.sha256(payload).hexdigest() == digest:
+                self._versions[digest] = run["version"]
+                return run["version"]
+        self._versions[digest] = None
+        return None
+
+    def _version_label(self, version, entities):
+        """Readable form of the model the satellite reports it is running."""
+        if version is not None:
+            return f"v{version}"
+        entity_id = entities.get("runtime_hash_entity")
+        state = self.hass.states.get(entity_id) if entity_id else None
+        raw = state.state if state else None
+        digest = normalise_hash(raw)
+        if digest is not None:
+            # A model the trainer no longer has in its history.
+            return abbreviate(digest)
+        if raw == "unknown":
+            return "compiled"
+        return None
+
     async def _async_update_data(self):
         try:
             mode = self.adapter
@@ -275,6 +340,15 @@ class TrainerCoordinator(DataUpdateCoordinator):
             ]
             extras = [x.strip() for x in self.settings.get(CONF_EXTRA_TARGETS, "").split(",") if x.strip()]
             targets = list(dict.fromkeys(x for x in (active + extras) if x))
+            trainer_version = await self._async_model_version(key, model_file, digest)
+            installed_version = trainer_version
+            if mode != "esphome":
+                installed_version = None
+            elif self.installed_hash != digest:
+                # Older model than the trainer publishes, or a compiled fallback.
+                installed_version = await self._async_model_version(
+                    key, model_file, self.installed_hash
+                )
             device_ready = True
             if mode == "esphome":
                 # An ESPHome text entity is often "unavailable" during HA
@@ -286,9 +360,21 @@ class TrainerCoordinator(DataUpdateCoordinator):
                     # temporarily returning HTTP 500. Keep it synchronized.
                     await self._set_text(CONF_MANIFEST, manifest_url)
                     await self._set_text(CONF_TARGETS, ",".join(targets))
+                    entities = configured_entities(self.hass, self.settings)
                     # Also synchronize the uploader base URL if supported.
-                    if configured_entities(self.hass, self.settings).get("trainer_url_entity"):
+                    if entities.get("trainer_url_entity"):
                         await self._set_text("trainer_url_entity", self.settings[CONF_URL])
+                    if entities.get(CONF_VERSION):
+                        label = self._version_label(installed_version, entities)
+                        if label is not None:
+                            try:
+                                await self._set_text(CONF_VERSION, label)
+                            except HomeAssistantError as err:
+                                # Purely cosmetic: never gate deployment on it.
+                                _LOGGER.debug(
+                                    "Could not publish the model version to %s: %s",
+                                    self.device_id, err,
+                                )
                 except HomeAssistantError as err:
                     device_ready = False
                     _LOGGER.info("Wake-word satellite %s not ready for synchronization: %s", self.device_id, err)
@@ -297,6 +383,8 @@ class TrainerCoordinator(DataUpdateCoordinator):
                 "manifest_json": manifest_json, "model_bytes": model_bytes,
                 "model": model, "key": key, "targets": targets, "adapter": mode,
                 "manifest_error": manifest_error, "device_ready": device_ready,
+                "trainer_version": trainer_version,
+                "installed_version": installed_version,
             }
         except (ClientError, asyncio.TimeoutError, ValueError, KeyError, UpdateFailed,
                 UnsupportedDevice) as err:
@@ -453,6 +541,24 @@ class TrainerCoordinator(DataUpdateCoordinator):
             raise HomeAssistantError("Timed out waiting for confirmed model installation")
 
 
+def _hide_runtime_digest(hass, entities):
+    """Collapse the runtime SHA-256 sensor on the device page.
+
+    The full 64-character digest is the proof of which model is loaded, and the
+    integration keeps reading it, but Home Assistant prints it verbatim on the
+    satellite's device page where it overflows the row and means nothing to a
+    user. The device's model version entity carries the readable version ("v7")
+    instead.
+    """
+    entity_id = entities.get("runtime_hash_entity")
+    if not entity_id:
+        return
+    registry = er.async_get(hass)
+    if registry.async_get(entity_id) is None:
+        return
+    registry.async_update_entity(entity_id, hidden_by=er.RegistryEntryDisabler.USER)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     selected = {**entry.data, **entry.options}.get(CONF_DEVICE)
     device_ids = selected if isinstance(selected, list) else ([selected] if selected else [None])
@@ -518,6 +624,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # We also watch the runtime_hash_entity so that a model deployment
             # (which changes the hash) immediately updates the update entity.
             entities = configured_entities(hass, coordinator.settings)
+            # The satellite may connect after the integration was set up; hide
+            # the digest now that its entities are actually registered.
+            _hide_runtime_digest(hass, entities)
             ids = [entities[role] for role in (CONF_TARGETS, CONF_MANIFEST)]
             if entities.get("runtime_hash_entity"):
                 ids.append(entities["runtime_hash_entity"])

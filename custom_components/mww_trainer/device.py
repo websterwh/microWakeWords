@@ -44,6 +44,7 @@ def direct_entities(hass, device_id):
     # Optional capabilities are discovered without excluding older firmware.
     for role, domain, words in (
         ("runtime_hash_entity", "sensor", ("runtime", "model", "sha256")),
+        ("version_entity", "text", ("model", "version")),
         ("trainer_url_entity", "text", ("trainer", "app", "url")),
         ("trainer_applied_entity", "text_sensor", ("trainer", "capture", "gate")),
     ):

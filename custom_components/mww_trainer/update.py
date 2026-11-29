@@ -46,18 +46,25 @@ class TrainerModelUpdate(CoordinatorEntity, UpdateEntity):
 
     @property
     def installed_version(self):
-        """Display form of the digest the satellite reports, or None if unknown.
+        """Display form of the model the satellite reports it is running.
 
-        Home Assistant renders this string on the device page, where a full
-        64-character digest dominates the row. Only the display length is
-        shortened; the full digest stays in ``installed_hash`` and in the
-        revision ledger, and every comparison uses those full values.
+        Home Assistant renders this string on the device page, so it is the
+        trainer's own publish version ("v7") when that version is known, and a
+        12-character digest prefix otherwise. The full digest stays in
+        ``installed_hash`` and in the revision ledger, and decides every
+        comparison.
         """
+        version = (self.coordinator.data or {}).get("installed_version")
+        if version is not None:
+            return f"v{version}"
         return abbreviate(self._status.installed_hash)
 
     @property
     def latest_version(self):
         """Display form of the trainer's newest published model revision."""
+        version = (self.coordinator.data or {}).get("trainer_version")
+        if version is not None:
+            return f"v{version}"
         return abbreviate(self._status.trainer_hash)
 
     @property
@@ -93,6 +100,8 @@ class TrainerModelUpdate(CoordinatorEntity, UpdateEntity):
             "delivery": "ESPHome runtime update",
             "trainer_model_hash": status.trainer_hash,
             "installed_hash": status.installed_hash,
+            "trainer_version": (self.coordinator.data or {}).get("trainer_version"),
+            "installed_version_number": (self.coordinator.data or {}).get("installed_version"),
             "installed_version_short": abbreviate(status.installed_hash),
             "latest_version_short": abbreviate(status.trainer_hash),
             "baseline_hash": status.baseline_hash,
@@ -130,7 +139,9 @@ class TrainerModelUpdate(CoordinatorEntity, UpdateEntity):
             return f"{label}: publish to Home Assistant; restart and select on device"
         if data.get("manifest_error"):
             return f"{label}: trainer manifest unavailable; check trainer server logs"
-        summary = f"Trained model: {label} · model {abbreviate(status.trainer_hash)}"
+        summary = f"Trained model: {label} · {self.latest_version or 'unknown'}"
+        if self.installed_version:
+            summary += f" running {self.installed_version}"
         if status.trainer_revision:
             summary += f" · trained {status.trainer_revision}"
         if status.new_release:

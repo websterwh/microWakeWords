@@ -67,6 +67,14 @@ The 12-character abbreviations are now display-only (`installed_version_short`, 
 
 Training capture targets come from the trainer's **active wake-word library selection** (`/api/wake_word_library` with `active: true`) plus explicitly configured additional phrases, rather than requiring auto-training to be enabled. An empty target list continues to disable capture. These changes require updating the **Home Assistant integration only**, not another ESPHome flash. The Voice PE's native entity list remains visible on its device page; the integration operates those entities automatically rather than changing their presentation.
 
+## Version 0.4.7: the trainer's version number on the device page
+
+The satellite's device page showed the full 64-character **Runtime Model SHA256** value, which overflowed the row and told the user nothing. The sensor is still published and still read for verification, but the integration now hides it in Home Assistant's entity registry, and the readable form is a new **Trainer Model Version** field: the trainer's own publish number for the model the satellite is running (for example `v7`). If the satellite runs a model the trainer no longer lists, the field falls back to the 12-character digest prefix, and a compiled-only fallback shows `compiled`. The integration writes this field, so do not edit it manually.
+
+The trainer reports publishes as numbered versions (`/api/wake_word_library/<key>/history`) but a satellite can only report a digest, so the number is recovered by matching the digest against the run artifacts and cached per digest. The update entity's installed/latest versions now use the same numbers when they are known.
+
+**One ESPHome reflash is necessary** to add the `Trainer Model Version` text entity; Home Assistant integration updates alone cannot add it. Hiding the digest is only presentation: installed-model verification still compares the full digest.
+
 ## Version 0.4.6: shorter versions on the device page
 
 Home Assistant prints the update entity's installed and latest version on the device page, so a full 64-character digest fills that row. Both strings are now the 12-character display form (for example `342c5ec7ce38`). Installed and latest still shorten identically, so equality between them is unchanged, and `has_update` still comes from the revision ledger. Full digests remain available in the entity attributes (`trainer_model_hash`, `installed_hash`, `baseline_hash`) and decide every revision comparison; nothing is truncated internally.
