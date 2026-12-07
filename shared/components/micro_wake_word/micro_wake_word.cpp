@@ -842,8 +842,8 @@ bool MicroWakeWord::activate_runtime_model_partition_(const esp_partition_t *par
   RAMAllocator<uint8_t> model_allocator;
   uint8_t *model_copy = model_allocator.allocate(header.model_size);
   if (model_copy == nullptr) {
-    ESP_LOGW(TAG, "Failed to allocate %zu bytes for runtime microWakeWord model '%s'.", header.model_size,
-             header.wake_word);
+    ESP_LOGW(TAG, "Failed to allocate %zu bytes for runtime microWakeWord model '%s'.",
+             static_cast<size_t>(header.model_size), header.wake_word);
     esp_partition_munmap(mmap_handle);
     return false;
   }
