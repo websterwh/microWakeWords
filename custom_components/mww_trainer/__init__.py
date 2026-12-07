@@ -541,22 +541,25 @@ class TrainerCoordinator(DataUpdateCoordinator):
             raise HomeAssistantError("Timed out waiting for confirmed model installation")
 
 
-def _hide_runtime_digest(hass, entities):
-    """Collapse the runtime SHA-256 sensor on the device page.
+def _hide_trainer_diagnostics(hass, entities):
+    """Collapse the trainer's plumbing entities on the device page.
 
-    The full 64-character digest is the proof of which model is loaded, and the
-    integration keeps reading it, but Home Assistant prints it verbatim on the
-    satellite's device page where it overflows the row and means nothing to a
-    user. The device's model version entity carries the readable version ("v7")
-    instead.
+    The runtime digest, the pull status and count, and the applied-targets gate
+    are how the integration proves a deployment landed. Home Assistant prints
+    them verbatim on the satellite's device page, where they mean nothing to a
+    user; the model version entity carries the readable version ("v11").
+    Hiding an entry leaves it in the state machine, so the reads still work.
     """
-    entity_id = entities.get("runtime_hash_entity")
-    if not entity_id:
-        return
     registry = er.async_get(hass)
-    if registry.async_get(entity_id) is None:
-        return
-    registry.async_update_entity(entity_id, hidden_by=er.RegistryEntryDisabler.USER)
+    for role in (
+        "runtime_hash_entity", CONF_STATUS, CONF_COUNT, "trainer_applied_entity",
+    ):
+        entity_id = entities.get(role)
+        if not entity_id or registry.async_get(entity_id) is None:
+            continue
+        registry.async_update_entity(
+            entity_id, hidden_by=er.RegistryEntryDisabler.USER
+        )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -626,7 +629,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entities = configured_entities(hass, coordinator.settings)
             # The satellite may connect after the integration was set up; hide
             # the digest now that its entities are actually registered.
-            _hide_runtime_digest(hass, entities)
+            _hide_trainer_diagnostics(hass, entities)
             ids = [entities[role] for role in (CONF_TARGETS, CONF_MANIFEST)]
             if entities.get("runtime_hash_entity"):
                 ids.append(entities["runtime_hash_entity"])

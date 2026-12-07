@@ -53,22 +53,6 @@ text_sensor:
           return x;
 
   - platform: template
-    name: "Alexa Runtime Model"
-    id: alexa_runtime_model
-    icon: mdi:brain
-    entity_category: diagnostic
-    update_interval: 5s
-    lambda: |-
-      const auto &active = id(mww).get_active_runtime_wake_word();
-      return active.empty() ? std::string("Compiled") : active;
-    filters:
-      - lambda: |-
-          static std::string last_value;
-          if (x == last_value) return {};
-          last_value = x;
-          return x;
-
-  - platform: template
     name: "Trainer Capture Gate"
     id: trainer_capture_gate
     icon: mdi:shield-key-outline
