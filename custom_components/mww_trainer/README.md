@@ -11,7 +11,15 @@ In **Settings → Devices & services → Add integration → microWakeWord Train
 3. **Wake-word devices** (select one or multiple ESPHome trainer devices, EchoLocal or techo5 satellites).
 4. Optional additional training target phrases and automatic update mode.
 
-You do **not** need to select individual entity IDs. For direct ESPHome devices the integration discovers the update button, update status, update counter, model manifest text field, and active-target text field from the chosen device. Compatible devices are detected by available features, not by Voice PE model name.
+You do **not** need to select individual entity IDs. For direct ESPHome devices the integration discovers the update button, the model manifest text field and the active-target text field from the chosen device. The update status, update counter and loaded-model digest are reported over the native API by current firmware (see [Deployment state over the native API](#deployment-state-over-the-native-api)); firmware that still publishes them as entities keeps working. Compatible devices are detected by available features, not by Voice PE model name.
+
+## Deployment state over the native API
+
+The pull status, the update counter, the allowlist the firmware actually applied, and the digest of the loaded model used to be four diagnostic entities on the satellite's device page. Only this integration ever read them, so they were deleted. Current firmware instead calls the `mww_trainer.report_status` action with those four values whenever one of them changes, and once a minute regardless, and the integration keeps the answer in memory.
+
+Hiding an entity is not removal: Home Assistant still lists every enabled entity on a device page, marked "(Hidden)". Once a satellite reports, the integration removes the entity-registry entries an older flash created.
+
+This needs one setting: **ESPHome integration → the satellite → Configure → "Allow the device to perform Home Assistant actions"**. Without it Home Assistant rejects the call, the integration logs a warning, and the installed version stays unknown, so nothing is recorded as deployed that the device did not confirm. Expect **one ESPHome reflash**; the Home Assistant integration update alone cannot remove the entities.
 
 ## Supported backends
 
@@ -43,7 +51,7 @@ A trainer-side HTTP 500 on `/api/trained_wake_words/<model>.esphome.json` no lon
 
 For direct ESPHome satellites, **Trainer Model Manifest URL**, **Trainer App URL** and **Trainer Active Wake Words** are synchronized by the Home Assistant integration. Do not edit those fields manually. An unavailable trainer manifest endpoint does **not** prevent its URL from being populated; direct installation still requires the trainer to serve a valid manifest.
 
-The updated ESPHome package publishes a **Runtime Model SHA256** diagnostic sensor, which hashes the actual validated .tflite bytes active in the runtime slot, including models restored from flash after reboot. HA compares that digest to the trainer's model checksum. When a device has no readable fingerprint (older firmware, offline, or compiled-only fallback), its installed version is *unknown*, and no unverified update notification is shown. Automatic direct deployments wait for an installed hash. Model changes update HA immediately, without depending on integration deployment history.
+The updated ESPHome package reports the **SHA-256 of the runtime model**, a hash of the actual validated .tflite bytes active in the runtime slot, including models restored from flash after reboot. HA compares that digest to the trainer's model checksum. (Firmware after 0.5.0 reports it over the native API instead of as an entity.) When a device has no readable fingerprint (older firmware, offline, or compiled-only fallback), its installed version is *unknown*, and no unverified update notification is shown. Automatic direct deployments wait for an installed hash. Model changes update HA immediately, without depending on integration deployment history.
 
 **One ESPHome reflash is necessary to add the hash sensor and correct the runtime update button.** Afterwards install v0.4.0 through the Home Assistant Marketplace, restart Home Assistant, and verify that the runtime hash sensor is visible and the trainer URL entities are populated. The old update automation should remain disabled.
 
@@ -67,9 +75,13 @@ The 12-character abbreviations are now display-only (`installed_version_short`, 
 
 Training capture targets come from the trainer's **active wake-word library selection** (`/api/wake_word_library` with `active: true`) plus explicitly configured additional phrases, rather than requiring auto-training to be enabled. An empty target list continues to disable capture. These changes require updating the **Home Assistant integration only**, not another ESPHome flash. The Voice PE's native entity list remains visible on its device page; the integration operates those entities automatically rather than changing their presentation.
 
+## Version 0.5.0: the diagnostic entities are gone
+
+The four trainer diagnostics are no longer entities at all, so nothing of theirs can appear on the satellite's device page. The firmware reports them to `mww_trainer.report_status`; the integration reads that report first and falls back to the old entities only for firmware that still publishes them. Requires the updated `mww_trainer.yaml` package and the ESPHome action permission described above.
+
 ## Version 0.4.7: the trainer's version number on the device page
 
-The satellite's device page showed the full 64-character **Runtime Model SHA256** value, which overflowed the row and told the user nothing. The sensor is still published and still read for verification, but the integration now hides it in Home Assistant's entity registry, and the readable form is a new **Trainer Model Version** field: the trainer's own publish number for the model the satellite is running (for example `v7`). If the satellite runs a model the trainer no longer lists, the field falls back to the 12-character digest prefix, and a compiled-only fallback shows `compiled`. The integration writes this field, so do not edit it manually.
+The satellite's device page showed the full 64-character **Runtime Model SHA256** value, which overflowed the row and told the user nothing. That firmware hid the sensor in Home Assistant's entity registry; version 0.5.0 deleted it (and its three siblings) instead of hiding them. The readable form is the **Trainer Model Version** field: the trainer's own publish number for the model the satellite is running (for example `v7`). If the satellite runs a model the trainer no longer lists, the field falls back to the 12-character digest prefix, and a compiled-only fallback shows `compiled`. The integration writes this field, so do not edit it manually.
 
 The trainer reports publishes as numbered versions (`/api/wake_word_library/<key>/history`) but a satellite can only report a digest, so the number is recovered by matching the digest against the run artifacts and cached per digest. The update entity's installed/latest versions now use the same numbers when they are known.
 

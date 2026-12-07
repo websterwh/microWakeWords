@@ -4,14 +4,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from datetime import timedelta
 from urllib.parse import quote
 
+import voluptuous as vol
 from aiohttp import ClientError, ClientTimeout
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -22,8 +24,12 @@ from .const import (
     DOMAIN, CONF_URL, CONF_MODEL, CONF_BUTTON, CONF_STATUS,
     CONF_COUNT, CONF_TARGETS, CONF_MANIFEST, CONF_VERSION,
     CONF_EXTRA_TARGETS, CONF_AUTO, CONF_DEVICE, SCAN_INTERVAL_SECONDS,
+    REPORT_SERVICE, REPORT_STORE,
 )
-from .device import device_adapter, configured_entities, UnsupportedDevice
+from .device import (
+    device_adapter, configured_entities, legacy_diagnostic_entities,
+    UnsupportedDevice,
+)
 from .revision import (
     MAX_AUTO_ATTEMPTS, RevisionStatus, RevisionTracker, abbreviate,
     may_auto_install, normalise_hash, verified_deployment,
@@ -57,6 +63,67 @@ def revision_group(hass: HomeAssistant, settings):
     return group
 
 
+def _status_key(value):
+    """Normalise a node name so a satellite and its reports agree."""
+    return re.sub(r"[^a-z0-9]", "", str(value or "").casefold())
+
+
+def _device_node_name(hass, device_id):
+    """Node name of the ESPHome device behind a Home Assistant device id."""
+    device = dr.async_get(hass).async_get(device_id)
+    if device is None:
+        return None
+    for entry_id in device.config_entries:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is not None and entry.domain == "esphome":
+            return _status_key(entry.title)
+    return None
+
+
+def _retire_trainer_diagnostics(hass, device_id, reported):
+    """Take the trainer's plumbing off the satellite's device page.
+
+    Firmware that reports over the native API publishes no such entities, so the
+    registry entries an older flash created are removed outright. Firmware that
+    still publishes them stays in the state machine and is merely hidden, because
+    the integration reads their state.
+    """
+    if not device_id:
+        return
+    registry = er.async_get(hass)
+    for entity_id in legacy_diagnostic_entities(hass, device_id):
+        if reported:
+            registry.async_remove(entity_id)
+        elif registry.async_get(entity_id) is not None:
+            registry.async_update_entity(
+                entity_id, hidden_by=er.RegistryEntryDisabler.USER
+            )
+
+
+async def _async_report_status(call):
+    """Store the deployment state a satellite pushes over the native API.
+
+    This replaced the diagnostics the firmware used to publish as entities: the
+    pull status, the update count, the allowlist it actually applied, and the
+    digest of the loaded model. Only this integration ever read them, and Home
+    Assistant printed all four on the satellite's device page.
+    """
+    hass = call.hass
+    key = _status_key(call.data.get("device"))
+    payload = {
+        "status": call.data.get("status"),
+        "count": call.data.get("count"),
+        "gate": call.data.get("gate"),
+        "hash": call.data.get("hash"),
+    }
+    store = hass.data.setdefault(REPORT_STORE, {})
+    previous = store.get(key)
+    store[key] = payload
+    for coordinators in (hass.data.get(DOMAIN) or {}).values():
+        for coordinator in coordinators:
+            coordinator.async_status_reported(key, payload, previous)
+
+
 class TrainerCoordinator(DataUpdateCoordinator):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, device_id=None):
         super().__init__(
@@ -80,6 +147,9 @@ class TrainerCoordinator(DataUpdateCoordinator):
         # the trainer's own version number is what its UI shows, and it is what
         # makes the satellite's device page readable.
         self._versions = {}
+        # Node name the firmware uses to identify its status reports.
+        self.report_key = _device_node_name(hass, device_id) if device_id else None
+        self._report_warning_sent = False
 
     @property
     def settings(self):
@@ -95,12 +165,52 @@ class TrainerCoordinator(DataUpdateCoordinator):
             return "esphome"
         return device_adapter(self.hass, self.settings[CONF_DEVICE])[0]
 
+    def _report(self):
+        """Deployment state the satellite last pushed, if any.
+
+        Current firmware calls ``mww_trainer.report_status`` instead of
+        publishing the diagnostic entities older firmware created.
+        """
+        store = self.hass.data.get(REPORT_STORE) or {}
+        if not store:
+            return None
+        if self.report_key is not None:
+            return store.get(self.report_key)
+        # A hand-added entry may not resolve to an ESPHome node name. With one
+        # report outstanding there is only one satellite it can belong to.
+        return next(iter(store.values())) if len(store) == 1 else None
+
+    def async_status_reported(self, key, payload, previous):
+        """React to a satellite's pushed deployment state."""
+        if key and self.report_key and key != self.report_key:
+            return
+        # Firmware that reports publishes no diagnostics; drop what an older
+        # flash left in the entity registry.
+        _retire_trainer_diagnostics(self.hass, self.device_id, True)
+        if previous == payload:
+            return
+        self.hass.async_create_task(self.async_request_refresh())
+
+    def _device_status(self):
+        """Deployment status the satellite reports, or None when unknown."""
+        report = self._report()
+        if report is not None:
+            return report.get("status") or None
+        entity_id = configured_entities(self.hass, self.settings).get(CONF_STATUS)
+        state = self.hass.states.get(entity_id) if entity_id else None
+        return state.state if state is not None else None
+
     @property
     def installed_hash(self):
         if self.adapter == "ha_catalog":
             return self.published_hash
         # Trust what the firmware reports, NOT the integration's saved history.
-        # Older firmware has no hash sensor: unknown is not "update available".
+        report = self._report()
+        if report is not None:
+            # Full 64-character digest only. An empty value means the compiled
+            # fallback is running, not a trained model.
+            return normalise_hash(report.get("hash"))
+        # Older firmware has no fingerprint at all: unknown is not an update.
         entities = configured_entities(self.hass, self.settings)
         entity_id = entities.get("runtime_hash_entity")
         state = self.hass.states.get(entity_id) if entity_id else None
@@ -253,6 +363,14 @@ class TrainerCoordinator(DataUpdateCoordinator):
         """Readable form of the model the satellite reports it is running."""
         if version is not None:
             return f"v{version}"
+        report = self._report()
+        if report is not None:
+            raw = report.get("hash")
+            digest = normalise_hash(raw)
+            if digest is not None:
+                # A model the trainer no longer has in its history.
+                return abbreviate(digest)
+            return "compiled" if raw is not None else None
         entity_id = entities.get("runtime_hash_entity")
         state = self.hass.states.get(entity_id) if entity_id else None
         raw = state.state if state else None
@@ -361,6 +479,15 @@ class TrainerCoordinator(DataUpdateCoordinator):
                     await self._set_text(CONF_MANIFEST, manifest_url)
                     await self._set_text(CONF_TARGETS, ",".join(targets))
                     entities = configured_entities(self.hass, self.settings)
+                    if (self._report() is None and not self._report_warning_sent
+                            and not entities.get("runtime_hash_entity")):
+                        self._report_warning_sent = True
+                        _LOGGER.warning(
+                            "Satellite %s has not reported its model state. Allow "
+                            "the device to perform Home Assistant actions (ESPHome "
+                            "integration -> the satellite -> Configure) so the "
+                            "trainer can verify deployments", self.device_id,
+                        )
                     # Also synchronize the uploader base URL if supported.
                     if entities.get("trainer_url_entity"):
                         await self._set_text("trainer_url_entity", self.settings[CONF_URL])
@@ -410,6 +537,10 @@ class TrainerCoordinator(DataUpdateCoordinator):
         certain it held the active wake word. The gate entity is derived from
         the component's parsed allowlist, so it cannot agree by accident.
         """
+        report = self._report()
+        if report is not None:
+            # The component's parsed allowlist; empty means it uploads nothing.
+            return report.get("gate")
         entity_id = configured_entities(self.hass, self.settings).get("trainer_applied_entity")
         state = self.hass.states.get(entity_id) if entity_id else None
         if state is None or state.state in ("unknown", "unavailable"):
@@ -452,7 +583,14 @@ class TrainerCoordinator(DataUpdateCoordinator):
             )
 
     def _count(self):
-        state = self.hass.states.get(configured_entities(self.hass, self.settings)[CONF_COUNT])
+        report = self._report()
+        if report is not None:
+            try:
+                return int(float(report.get("count")))
+            except (TypeError, ValueError):
+                return None
+        entity_id = configured_entities(self.hass, self.settings).get(CONF_COUNT)
+        state = self.hass.states.get(entity_id) if entity_id else None
         if state is None:
             return None
         try:
@@ -514,9 +652,11 @@ class TrainerCoordinator(DataUpdateCoordinator):
                     "Trainer returned an error for the ESPHome manifest. Check trainer logs: "
                     + self.data["manifest_error"]
                 )
+            # A satellite that reports over the native API may not have sent
+            # anything yet, so the counter can be unknown. The confirmation
+            # below still requires the loaded digest to match, so an absent
+            # count can never record an installation that did not happen.
             initial_count = self._count()
-            if initial_count is None:
-                raise HomeAssistantError("Model update counter is unavailable")
             await self._set_text(CONF_MANIFEST, self.data["manifest"])
             await self.hass.services.async_call(
                 "button", "press",
@@ -526,13 +666,12 @@ class TrainerCoordinator(DataUpdateCoordinator):
             for _ in range(120):
                 await asyncio.sleep(1)
                 count = self._count()
-                status = self.hass.states.get(
-                    configured_entities(self.hass, self.settings)[CONF_STATUS]
-                )
-                if status is not None and status.state.casefold() == "failed":
+                status = self._device_status()
+                if status is not None and status.casefold() == "failed":
                     raise HomeAssistantError("Device reported model update failure")
-                if (count is not None and count > initial_count and status is not None
-                        and status.state.casefold() == "success"):
+                if (status is not None and status.casefold() == "success"
+                        and (initial_count is None
+                             or (count is not None and count > initial_count))):
                     # Never record an installation the device does not confirm.
                     self.deployed_hash = await self._async_confirm_deployment(target_hash)
                     await self.save()
@@ -541,28 +680,12 @@ class TrainerCoordinator(DataUpdateCoordinator):
             raise HomeAssistantError("Timed out waiting for confirmed model installation")
 
 
-def _hide_trainer_diagnostics(hass, entities):
-    """Collapse the trainer's plumbing entities on the device page.
-
-    The runtime digest, the pull status and count, and the applied-targets gate
-    are how the integration proves a deployment landed. Home Assistant prints
-    them verbatim on the satellite's device page, where they mean nothing to a
-    user; the model version entity carries the readable version ("v11").
-    Hiding an entry leaves it in the state machine, so the reads still work.
-    """
-    registry = er.async_get(hass)
-    for role in (
-        "runtime_hash_entity", CONF_STATUS, CONF_COUNT, "trainer_applied_entity",
-    ):
-        entity_id = entities.get(role)
-        if not entity_id or registry.async_get(entity_id) is None:
-            continue
-        registry.async_update_entity(
-            entity_id, hidden_by=er.RegistryEntryDisabler.USER
-        )
-
-
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    if not hass.services.has_service(DOMAIN, REPORT_SERVICE):
+        hass.services.async_register(
+            DOMAIN, REPORT_SERVICE, _async_report_status,
+            schema=vol.Schema({vol.Required("device"): str}, extra=vol.ALLOW_EXTRA),
+        )
     selected = {**entry.data, **entry.options}.get(CONF_DEVICE)
     device_ids = selected if isinstance(selected, list) else ([selected] if selected else [None])
     coordinators = []
@@ -627,9 +750,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # We also watch the runtime_hash_entity so that a model deployment
             # (which changes the hash) immediately updates the update entity.
             entities = configured_entities(hass, coordinator.settings)
-            # The satellite may connect after the integration was set up; hide
-            # the digest now that its entities are actually registered.
-            _hide_trainer_diagnostics(hass, entities)
+            # The satellite may connect after the integration was set up. Its
+            # registry entries exist by now: drop the ones an older flash made,
+            # or hide them while the firmware still publishes and needs them.
+            _retire_trainer_diagnostics(
+                hass, coordinator.device_id, coordinator._report() is not None
+            )
             ids = [entities[role] for role in (CONF_TARGETS, CONF_MANIFEST)]
             if entities.get("runtime_hash_entity"):
                 ids.append(entities["runtime_hash_entity"])

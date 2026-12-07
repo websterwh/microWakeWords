@@ -13,6 +13,21 @@ REQUIRED = {
     CONF_MANIFEST: ("text", ("trainer", "model", "manifest", "url")),
 }
 
+# What identifies a satellite running the trainer package. The pull status and
+# update count are NOT here: current firmware reports its deployment state over
+# the native API instead of publishing entities, and requiring those entities
+# would make an up-to-date satellite undiscoverable. Older firmware still has
+# them, so they stay optional (see OPTIONAL_DIAGNOSTICS).
+DETECT = (CONF_BUTTON, CONF_TARGETS, CONF_MANIFEST)
+
+# Entities that old firmware created purely so the integration could read them.
+LEGACY_DIAGNOSTICS = (
+    ("sensor", ("model", "update", "status")),
+    ("sensor", ("model", "update", "count")),
+    ("sensor", ("runtime", "model", "sha256")),
+    ("text_sensor", ("trainer", "capture", "gate")),
+)
+
 
 class UnsupportedDevice(ValueError):
     """Selected device lacks a supported trainer deployment method."""
@@ -28,7 +43,8 @@ def direct_entities(hass, device_id):
     """Return exact unique ESPHome trainer entities or None."""
     entities = er.async_entries_for_device(er.async_get(hass), device_id)
     found = {}
-    for role, (domain, tokens) in REQUIRED.items():
+    for role in DETECT:
+        domain, tokens = REQUIRED[role]
         matches = [
             e.entity_id for e in entities
             if not e.disabled_by and e.entity_id.startswith(domain + ".")
@@ -43,6 +59,8 @@ def direct_entities(hass, device_id):
         found[role] = matches[0]
     # Optional capabilities are discovered without excluding older firmware.
     for role, domain, words in (
+        (CONF_STATUS, "sensor", ("model", "update", "status")),
+        (CONF_COUNT, "sensor", ("model", "update", "count")),
         ("runtime_hash_entity", "sensor", ("runtime", "model", "sha256")),
         ("version_entity", "text", ("model", "version")),
         ("trainer_url_entity", "text", ("trainer", "app", "url")),
@@ -55,6 +73,20 @@ def direct_entities(hass, device_id):
         ]
         if len(matches) == 1:
             found[role] = matches[0]
+    return found
+
+
+def legacy_diagnostic_entities(hass, device_id):
+    """Entity-registry leftovers from firmware that published its state."""
+    found = []
+    for entry in er.async_entries_for_device(er.async_get(hass), device_id):
+        description = _description(entry)
+        if any(
+            entry.entity_id.startswith(domain + ".")
+            and all(word in description for word in words)
+            for domain, words in LEGACY_DIAGNOSTICS
+        ):
+            found.append(entry.entity_id)
     return found
 
 

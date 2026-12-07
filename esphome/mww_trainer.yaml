@@ -20,6 +20,56 @@ api:
         id(mww).set_capture_close_misses_enabled(id(capture_close_misses).state);
         id(mww).set_capture_upload_url(id(trainer_app_url).state);
         id(mww).set_capture_training_targets(id(capture_training_targets).state);
+        // A client that just connected has no state from this device yet, so
+        // the deduplication below must not swallow the first report.
+        id(mww_last_status_report).clear();
+    - script.execute: mww_report_status
+
+globals:
+  - id: mww_last_status_report
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+
+# The deployment state the trainer needs (pull status, update count, the
+# allowlist the firmware actually applied, and the digest of the loaded model)
+# used to be four diagnostic entities on the satellite's device page. Nothing a
+# user ever wants to see, but deleting them outright would blind the integration
+# that proves a deployment. So they are not entities at all any more: the device
+# calls one Home Assistant action and the integration keeps the answer.
+#
+# Home Assistant must be allowed to accept it: ESPHome integration -> the
+# satellite -> Configure -> "Allow the device to perform Home Assistant actions".
+script:
+  - id: mww_report_status
+    then:
+      - if:
+          condition:
+            lambda: |-
+              std::string report = id(mww).get_runtime_model_update_status();
+              report += "|" + std::to_string(id(mww).get_runtime_model_update_count());
+              report += "|" + id(mww).get_capture_training_targets_text();
+              report += "|" + id(mww).get_active_runtime_model_sha256();
+              if (report == id(mww_last_status_report)) {
+                return false;
+              }
+              id(mww_last_status_report) = report;
+              return true;
+          then:
+            - homeassistant.action:
+                action: mww_trainer.report_status
+                data_template:
+                  device: "{{ device }}"
+                  status: "{{ status }}"
+                  count: "{{ count }}"
+                  gate: "{{ gate }}"
+                  hash: "{{ hash }}"
+                variables:
+                  device: !lambda 'return App.get_name();'
+                  status: !lambda 'return std::string(id(mww).get_runtime_model_update_status());'
+                  count: !lambda 'return std::to_string(id(mww).get_runtime_model_update_count());'
+                  gate: !lambda 'return id(mww).get_capture_training_targets_text();'
+                  hash: !lambda 'return id(mww).get_active_runtime_model_sha256();'
 
 # Template text inputs have no on_value trigger: restore_value publishes the
 # restored value without firing set_action, so the component is never told it.
@@ -33,67 +83,20 @@ interval:
           id(mww).set_capture_upload_url(id(trainer_app_url).state);
           id(mww).set_capture_training_targets(id(capture_training_targets).state);
 
-text_sensor:
-  # The integration reads this digest to prove which model is loaded, and hides
-  # the entity so the 64-character value does not fill the device page. The
-  # version number below is what the device page shows.
-  - platform: template
-    name: "Runtime Model SHA256"
-    id: runtime_model_sha256
-    icon: mdi:fingerprint
-    entity_category: diagnostic
-    update_interval: 5s
-    lambda: |-
-      return id(mww).get_active_runtime_model_sha256();
-    filters:
-      - lambda: |-
-          static std::string last_value;
-          if (x == last_value) return {};
-          last_value = x;
-          return x;
+  # Cheap poll with the change check inside the script, so a deployment is
+  # visible to the integration within seconds of happening.
+  - interval: 2s
+    then:
+      - script.execute: mww_report_status
 
-  - platform: template
-    name: "Trainer Capture Gate"
-    id: trainer_capture_gate
-    icon: mdi:shield-key-outline
-    entity_category: diagnostic
-    update_interval: 5s
-    lambda: |-
-      return id(mww).get_capture_training_targets_text();
-    filters:
-      - lambda: |-
-          static std::string last_value;
-          if (x == last_value) return {};
-          last_value = x;
-          return x;
-
-  - platform: template
-    name: "Alexa Model Update Status"
-    id: alexa_model_update_status
-    icon: mdi:cloud-sync
-    entity_category: diagnostic
-    update_interval: 1s
-    lambda: |-
-      return {id(mww).get_runtime_model_update_status()};
-    filters:
-      - lambda: |-
-          static std::string last_value;
-          if (x == last_value) return {};
-          last_value = x;
-          return x;
-
-sensor:
-  - platform: template
-    name: "Alexa Model Update Count"
-    id: alexa_model_update_count
-    icon: mdi:counter
-    entity_category: diagnostic
-    accuracy_decimals: 0
-    update_interval: 1s
-    lambda: |-
-      return id(mww).get_runtime_model_update_count();
-    filters:
-      - delta: 1
+  # Re-send unconditionally even when nothing changed. This covers the case
+  # where the action call was rejected (Home Assistant actions not allowed yet,
+  # or Home Assistant not ready while it was starting) and the deduplication
+  # above would otherwise keep quiet indefinitely.
+  - interval: 60s
+    then:
+      - lambda: id(mww_last_status_report).clear();
+      - script.execute: mww_report_status
 
 button:
   - platform: template
