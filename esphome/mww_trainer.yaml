@@ -20,56 +20,27 @@ api:
         id(mww).set_capture_close_misses_enabled(id(capture_close_misses).state);
         id(mww).set_capture_upload_url(id(trainer_app_url).state);
         id(mww).set_capture_training_targets(id(capture_training_targets).state);
-        // A client that just connected has no state from this device yet, so
-        // the deduplication below must not swallow the first report.
-        id(mww_last_status_report).clear();
-    - script.execute: mww_report_status
 
-globals:
-  - id: mww_last_status_report
-    type: std::string
-    restore_value: false
-    initial_value: '""'
-
-# The deployment state the trainer needs (pull status, update count, the
-# allowlist the firmware actually applied, and the digest of the loaded model)
-# used to be four diagnostic entities on the satellite's device page. Nothing a
-# user ever wants to see, but deleting them outright would blind the integration
-# that proves a deployment. So they are not entities at all any more: the device
-# calls one Home Assistant action and the integration keeps the answer.
-#
-# Home Assistant must be allowed to accept it: ESPHome integration -> the
-# satellite -> Configure -> "Allow the device to perform Home Assistant actions".
-script:
-  - id: mww_report_status
-    then:
-      - if:
-          condition:
-            lambda: |-
-              std::string report = id(mww).get_runtime_model_update_status();
-              report += "|" + std::to_string(id(mww).get_runtime_model_update_count());
-              report += "|" + id(mww).get_capture_training_targets_text();
-              report += "|" + id(mww).get_active_runtime_model_sha256();
-              if (report == id(mww_last_status_report)) {
-                return false;
-              }
-              id(mww_last_status_report) = report;
-              return true;
-          then:
-            - homeassistant.action:
-                action: mww_trainer.report_status
-                data_template:
-                  device: "{{ device }}"
-                  status: "{{ status }}"
-                  count: "{{ count }}"
-                  gate: "{{ gate }}"
-                  hash: "{{ hash }}"
-                variables:
-                  device: !lambda 'return App.get_name();'
-                  status: !lambda 'return std::string(id(mww).get_runtime_model_update_status());'
-                  count: !lambda 'return std::to_string(id(mww).get_runtime_model_update_count());'
-                  gate: !lambda 'return id(mww).get_capture_training_targets_text();'
-                  hash: !lambda 'return id(mww).get_active_runtime_model_sha256();'
+  # The deployment state the trainer needs (pull status, update count, the
+  # allowlist the firmware actually applied, and the digest of the loaded model)
+  # used to be four diagnostic entities. Hiding them did not help, because Home
+  # Assistant lists every enabled entity on a device page and merely marks it
+  # "(Hidden)", so they are gone. The state is read on demand instead: Home
+  # Assistant calls this as esphome.<node>_mww_status and gets the JSON back.
+  #
+  # Read direction matters: a device calling into Home Assistant needs the
+  # per-device "Allow the device to perform Home Assistant actions" permission,
+  # while Home Assistant calling the device needs nothing enabled.
+  actions:
+    - action: mww_status
+      supports_response: only
+      then:
+        - api.respond:
+            data: !lambda |-
+              root["status"] = id(mww).get_runtime_model_update_status();
+              root["count"] = id(mww).get_runtime_model_update_count();
+              root["gate"] = id(mww).get_capture_training_targets_text();
+              root["hash"] = id(mww).get_active_runtime_model_sha256();
 
 # Template text inputs have no on_value trigger: restore_value publishes the
 # restored value without firing set_action, so the component is never told it.
@@ -82,21 +53,6 @@ interval:
       - lambda: |-
           id(mww).set_capture_upload_url(id(trainer_app_url).state);
           id(mww).set_capture_training_targets(id(capture_training_targets).state);
-
-  # Cheap poll with the change check inside the script, so a deployment is
-  # visible to the integration within seconds of happening.
-  - interval: 2s
-    then:
-      - script.execute: mww_report_status
-
-  # Re-send unconditionally even when nothing changed. This covers the case
-  # where the action call was rejected (Home Assistant actions not allowed yet,
-  # or Home Assistant not ready while it was starting) and the deduplication
-  # above would otherwise keep quiet indefinitely.
-  - interval: 60s
-    then:
-      - lambda: id(mww_last_status_report).clear();
-      - script.execute: mww_report_status
 
 button:
   - platform: template

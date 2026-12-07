@@ -12,6 +12,6 @@ CONF_EXTRA_TARGETS = "extra_targets"
 CONF_AUTO = "automatic_updates"
 SCAN_INTERVAL_SECONDS = 300
 
-# The firmware calls this action instead of publishing diagnostic entities.
-REPORT_SERVICE = "report_status"
-REPORT_STORE = f"{DOMAIN}_status_reports"
+# ESPHome action the firmware exposes for reading its deployment state.
+# Home Assistant registers it as esphome.<node>_<action>.
+STATUS_ACTION = "mww_status"

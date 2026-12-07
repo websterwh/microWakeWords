@@ -11,15 +11,17 @@ In **Settings → Devices & services → Add integration → microWakeWord Train
 3. **Wake-word devices** (select one or multiple ESPHome trainer devices, EchoLocal or techo5 satellites).
 4. Optional additional training target phrases and automatic update mode.
 
-You do **not** need to select individual entity IDs. For direct ESPHome devices the integration discovers the update button, the model manifest text field and the active-target text field from the chosen device. The update status, update counter and loaded-model digest are reported over the native API by current firmware (see [Deployment state over the native API](#deployment-state-over-the-native-api)); firmware that still publishes them as entities keeps working. Compatible devices are detected by available features, not by Voice PE model name.
+You do **not** need to select individual entity IDs. For direct ESPHome devices the integration discovers the update button, the model manifest text field and the active-target text field from the chosen device. The update status, update counter and loaded-model digest are read from the device on demand (see [Deployment state read on demand](#deployment-state-read-on-demand)); firmware that still publishes them as entities keeps working. Compatible devices are detected by available features, not by Voice PE model name.
 
-## Deployment state over the native API
+## Deployment state read on demand
 
-The pull status, the update counter, the allowlist the firmware actually applied, and the digest of the loaded model used to be four diagnostic entities on the satellite's device page. Only this integration ever read them, so they were deleted. Current firmware instead calls the `mww_trainer.report_status` action with those four values whenever one of them changes, and once a minute regardless, and the integration keeps the answer in memory.
+The pull status, the update counter, the allowlist the firmware actually applied, and the digest of the loaded model used to be four diagnostic entities on the satellite's device page. Only this integration ever read them, so they were deleted. Hiding them could not work: Home Assistant lists every enabled entity on a device page and merely marks it "(Hidden)".
 
-Hiding an entity is not removal: Home Assistant still lists every enabled entity on a device page, marked "(Hidden)". Once a satellite reports, the integration removes the entity-registry entries an older flash created.
+Current firmware exposes an ESPHome action, `mww_status`, which returns those four values as JSON. Home Assistant publishes it as `esphome.<node>_mww_status`, and the integration calls it on every trainer refresh, every 15 seconds (to catch a model deployed by hand), and once a second while it installs one.
 
-This needs one setting: **ESPHome integration → the satellite → Configure → "Allow the device to perform Home Assistant actions"**. Without it Home Assistant rejects the call, the integration logs a warning, and the installed version stays unknown, so nothing is recorded as deployed that the device did not confirm. Expect **one ESPHome reflash**; the Home Assistant integration update alone cannot remove the entities.
+Nothing has to be enabled on the ESPHome device. The "Allow the device to perform Home Assistant actions" option guards only the opposite direction — a device calling into Home Assistant — so having Home Assistant call the device needs no permission. Building the action requires **ESPHome 2025.12 or newer**, where action responses were added.
+
+Once a satellite answers, the integration also removes the entity-registry entries the previous firmware created, so those rows disappear on their own. Expect **one ESPHome reflash** to get the action; the Home Assistant integration update alone cannot remove the entities.
 
 ## Supported backends
 
@@ -77,7 +79,7 @@ Training capture targets come from the trainer's **active wake-word library sele
 
 ## Version 0.5.0: the diagnostic entities are gone
 
-The four trainer diagnostics are no longer entities at all, so nothing of theirs can appear on the satellite's device page. The firmware reports them to `mww_trainer.report_status`; the integration reads that report first and falls back to the old entities only for firmware that still publishes them. Requires the updated `mww_trainer.yaml` package and the ESPHome action permission described above.
+The four trainer diagnostics are no longer entities at all, so nothing of theirs can appear on the satellite's device page. The firmware answers the `mww_status` action instead, and the integration reads that answer first, falling back to the old entities only for firmware that still publishes them. Requires the updated `mww_trainer.yaml` package built by ESPHome 2025.12 or newer; no ESPHome option needs enabling.
 
 ## Version 0.4.7: the trainer's version number on the device page
 
