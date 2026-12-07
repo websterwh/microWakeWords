@@ -183,13 +183,19 @@ class TrainerCoordinator(DataUpdateCoordinator):
             response = await self.hass.services.async_call(
                 "esphome", service, {}, blocking=True, return_response=True,
             )
-        except (HomeAssistantError, TypeError, AttributeError) as err:
-            # Disconnected, mid-reload, or an ESPHome too old to answer.
+        except (HomeAssistantError, ClientError, asyncio.TimeoutError,
+                TypeError, AttributeError) as err:
+            # Disconnected, still reconnecting after a reboot, mid-reload, or an
+            # ESPHome too old to answer. A timed-out action raises a bare
+            # TimeoutError, which used to escape this read and fail the whole
+            # refresh: the satellite was then reported unavailable for a full
+            # scan interval because it had not rejoined the API yet.
             _LOGGER.debug(
-                "Reading esphome.%s failed for device %s: %s",
-                service, self.device_id, err,
+                "Reading esphome.%s failed for device %s: %s: %s",
+                service, self.device_id, type(err).__name__, err,
             )
-            # A satellite that cannot be read is not evidence of what it runs.
+            # A satellite that cannot be read is not evidence of what it runs,
+            # and asking is a side channel: never fail the refresh over it.
             self._status_report = None
             return None
         if not isinstance(response, dict):
@@ -541,11 +547,15 @@ class TrainerCoordinator(DataUpdateCoordinator):
             # go to the trainer's HTTP endpoint anyway, so a stale entry while
             # the trainer is briefly down costs nothing, and the previous value
             # is what the user actually selected.
+            detail = str(err) or "no message"
             _LOGGER.warning(
                 "Trainer refresh failed for %s; keeping the device's existing "
-                "upload allowlist: %s", self.device_id, err,
+                "upload allowlist: %s (%s)", self.device_id,
+                type(err).__name__, detail,
             )
-            raise UpdateFailed("Unable to refresh trainer: %s" % err) from err
+            raise UpdateFailed(
+                "Unable to refresh trainer: %s: %s" % (type(err).__name__, detail)
+            ) from err
 
     def _applied_targets(self):
         """Return the allowlist the firmware actually holds, if it reports one.
