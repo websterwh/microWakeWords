@@ -735,9 +735,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Requires a revision published after the baseline: the initial
             # adoption baseline is never installed automatically, and an
             # unknown or compiled-only satellite model never qualifies.
-            if (current._install_lock.locked() or
-                    not may_auto_install(status, automatic=current.automatic,
-                                         device_ready=device_ready, attempts=attempts)):
+            #
+            # The pre-flight checks mirror async_install so an attempt is only
+            # counted when one is actually made. Counting first and never
+            # refunding let an offline satellite (HA restart, device reboot,
+            # trainer restart) burn all three attempts for a revision without a
+            # single download being started, after which that revision could
+            # never install itself.
+            if (current._install_lock.locked()
+                    or not current.last_update_success or not current.data
+                    or (current.adapter == "esphome" and not device_ready)
+                    or not may_auto_install(status, automatic=current.automatic,
+                                            device_ready=device_ready,
+                                            attempts=attempts)):
                 return
             key = status.trainer_hash
             current.auto_attempts[key] = attempts + 1
