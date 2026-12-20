@@ -478,9 +478,10 @@ async def to_code(config):
     esp32.include_builtin_idf_component("esp_http_client")
     # Audio capture uses cJSON from the built-in ESP-IDF json component.
     esp32.include_builtin_idf_component("json")
-    # Runtime model hashing uses mbedtls/sha256.h directly; ESPHome excludes mbedtls
-    # from the build by default (it's normally pulled in transitively by TLS consumers).
-    esp32.include_builtin_idf_component("mbedtls")
+    # Runtime model hashing uses mbedTLS's PSA Crypto API (psa_hash_compute()),
+    # not the legacy mbedtls/sha256.h header mbedtls 4.x (ESP-IDF 6.1+) removed.
+    # mbedtls itself can't be excluded from an IDF build and MBEDTLS_PSA_CRYPTO_C
+    # is on by default, so no extra include/sdkconfig option is needed for it.
     esp32.add_idf_sdkconfig_option("CONFIG_MBEDTLS_CERTIFICATE_BUNDLE", True)
     _add_runtime_model_partition("mww_model_a", 0x40)
     _add_runtime_model_partition("mww_model_b", 0x41)

@@ -20,7 +20,10 @@
 
 #include <esp_http_client.h>
 #include <esp_heap_caps.h>
-#include <mbedtls/sha256.h>
+// mbedtls 4.x (ESP-IDF 6.1+) dropped the legacy per-algorithm headers
+// (mbedtls/sha256.h); hashing now goes through the PSA Crypto API, which
+// has provided psa_hash_compute() since mbedtls 3.x, so this works on both.
+#include <psa/crypto.h>
 
 #include <cJSON.h>
 #include <algorithm>
@@ -877,7 +880,13 @@ bool MicroWakeWord::activate_runtime_model_partition_(const esp_partition_t *par
   // Hash the exact validated model bytes, not the manifest or deployment
   // history. This also runs while restoring a previously installed A/B slot.
   unsigned char digest[32] = {};
-  if (mbedtls_sha256(model_copy, header.model_size, digest, 0) == 0) {
+  size_t digest_length = 0;
+  // psa_crypto_init() is safe to call repeatedly: once it succeeds, later
+  // calls are guaranteed to succeed too, and this only runs on a runtime
+  // model swap (not a hot path).
+  if (psa_crypto_init() == PSA_SUCCESS &&
+      psa_hash_compute(PSA_ALG_SHA_256, model_copy, header.model_size, digest, sizeof(digest), &digest_length) ==
+          PSA_SUCCESS) {
     static const char hex[] = "0123456789abcdef";
     std::string model_hash;
     model_hash.reserve(64);
