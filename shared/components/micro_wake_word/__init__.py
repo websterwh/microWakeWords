@@ -476,8 +476,15 @@ async def to_code(config):
     cg.add_build_flag("-DTF_LITE_DISABLE_X86_NEON")
     cg.add_build_flag("-DESP_NN")
     esp32.include_builtin_idf_component("esp_http_client")
-    # Audio capture uses cJSON from the built-in ESP-IDF json component.
-    esp32.include_builtin_idf_component("json")
+    # Runtime model manifests are parsed with cJSON. ESP-IDF removed its
+    # built-in "json" (cJSON) component entirely in IDF 6.0, so re-enabling
+    # it there is a no-op and the header goes missing; pull the managed
+    # espressif/cjson component instead. On IDF 5.x the built-in one still
+    # exists and is cheaper to just re-enable.
+    if esp32.idf_version() >= cv.Version(6, 0, 0):
+        esp32.add_idf_component(name="espressif/cjson", ref="1.7.19~2")
+    else:
+        esp32.include_builtin_idf_component("json")
     # Runtime model hashing uses mbedTLS's PSA Crypto API (psa_hash_compute()),
     # not the legacy mbedtls/sha256.h header mbedtls 4.x (ESP-IDF 6.1+) removed.
     # mbedtls itself can't be excluded from an IDF build and MBEDTLS_PSA_CRYPTO_C
